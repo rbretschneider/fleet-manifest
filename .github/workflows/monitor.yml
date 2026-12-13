@@ -1,9 +1,13 @@
 # Keeps manifest.json current for Nectar Mobile apps.
-#   - schedule: probe the service endpoint; update on change.
+#   - schedule: probe each app's service endpoint; update on change.
 #   - repository_dispatch (event_type: upstream): an infrastructure signal;
-#     state "degraded" flips to outage immediately, "restored" re-probes.
-#   - workflow_dispatch: manual maintenance switch.
+#     state "degraded" flips apps to outage immediately, "restored" re-probes.
+#     client_payload.app picks one app; omitted means every app.
+#   - workflow_dispatch: manual maintenance switch, per app or all.
 # Operational runbook lives in private documentation, not here.
+#
+# Shape: {"status","message","updatedAt", "apps": {"<app>": {"status","message","updatedAt"}}}
+# The top-level fields mirror apps.sync for clients that predate "apps".
 
 name: Manifest
 
@@ -14,13 +18,19 @@ on:
     types: [upstream]
   workflow_dispatch:
     inputs:
+      app:
+        description: "Which app"
+        type: choice
+        options: [all, sync, nidonotes]
+        required: true
+        default: all
       mode:
         description: "maintenance or auto"
         type: choice
         options: [maintenance, auto]
         required: true
       message:
-        description: "Message shown in apps"
+        description: "Message shown to users"
         required: false
         default: "Down for scheduled maintenance — back soon."
 
@@ -31,84 +41,121 @@ concurrency:
   group: manifest
   cancel-in-progress: false
 
+env:
+  APPS: >-
+    [
+      {"key": "sync", "health": "https://sync.nectarmobile.dev/health",
+       "outage": "Sync is temporarily unavailable. Your data is safe on your device and will catch up automatically."},
+      {"key": "nidonotes", "health": "https://api.nidonotes.com/health",
+       "outage": "NidoNotes is currently experiencing an outage or degraded performance. We are looking into it."}
+    ]
+
 jobs:
   update:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Determine desired state
+      - name: Decide and build manifest
         id: decide
         env:
           EVENT: ${{ github.event_name }}
           SIGNAL: ${{ github.event.client_payload.state }}
+          SIGNAL_APP: ${{ github.event.client_payload.app }}
+          INPUT_APP: ${{ inputs.app }}
           MODE: ${{ inputs.mode }}
           MESSAGE: ${{ inputs.message }}
         run: |
           set -euo pipefail
-          current_status=$(jq -r .status manifest.json)
+          now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          old=$(cat manifest.json)
 
-          status=""; message=""
-          case "$EVENT" in
-            workflow_dispatch)
-              if [ "$MODE" = "maintenance" ]; then
-                status="maintenance"; message="$MESSAGE"
-              else
-                status="probe"
-              fi
-              ;;
-            repository_dispatch)
-              if [ "$SIGNAL" = "degraded" ]; then
-                status="outage"
-                message="Sync is temporarily unavailable. Your data is safe on your device and will catch up automatically."
-              else
-                status="probe"
-              fi
-              ;;
-            schedule)
-              # The schedule never overrides a manual maintenance flag.
-              if [ "$current_status" = "maintenance" ]; then
-                echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
-              fi
-              status="probe"
-              ;;
-          esac
-
-          if [ "$status" = "probe" ]; then
-            healthy=false
+          probe() {
             for attempt in 1 2 3; do
-              if curl -sf --max-time 10 https://sync.nectarmobile.dev/health >/dev/null; then
-                healthy=true; break
-              fi
+              if curl -sf --max-time 10 "$1" >/dev/null; then return 0; fi
               sleep 20
             done
-            if [ "$healthy" = true ]; then
-              status="ok"; message=""
-            else
-              status="outage"
-              message="Sync is temporarily unavailable. Your data is safe on your device and will catch up automatically."
+            return 1
+          }
+
+          case "$EVENT" in
+            workflow_dispatch)   target="${INPUT_APP:-all}" ;;
+            repository_dispatch) target="${SIGNAL_APP:-all}" ;;
+            *)                   target="all" ;;
+          esac
+
+          new='{}'
+          while IFS= read -r row; do
+            key=$(jq -r .key <<<"$row")
+            health=$(jq -r .health <<<"$row")
+            outage_msg=$(jq -r .outage <<<"$row")
+
+            # Current entry; the legacy top level is sync's state.
+            cur=$(jq -c --arg k "$key" '
+              .apps[$k] // (if $k == "sync"
+                then {status: .status, message: .message, updatedAt: .updatedAt}
+                else {status: "ok", message: "", updatedAt: .updatedAt} end)' <<<"$old")
+            cur_status=$(jq -r .status <<<"$cur")
+
+            in_target=false
+            if [ "$target" = "all" ] || [ "$target" = "$key" ]; then in_target=true; fi
+
+            action="keep"
+            case "$EVENT" in
+              workflow_dispatch)
+                if [ "$in_target" = true ]; then
+                  if [ "$MODE" = "maintenance" ]; then action="maintenance"; else action="probe"; fi
+                fi ;;
+              repository_dispatch)
+                if [ "$in_target" = true ]; then
+                  if [ "$SIGNAL" = "degraded" ]; then action="outage"; else action="probe"; fi
+                fi ;;
+              schedule)
+                # The schedule never overrides a manual maintenance flag.
+                if [ "$cur_status" != "maintenance" ]; then action="probe"; fi ;;
+            esac
+
+            if [ "$action" = "probe" ]; then
+              if probe "$health"; then action="ok"; else action="outage"; fi
             fi
+
+            case "$action" in
+              keep)        entry="$cur" ;;
+              ok)          entry=$(jq -nc '{status: "ok", message: ""}') ;;
+              outage)      entry=$(jq -nc --arg m "$outage_msg" '{status: "outage", message: $m}') ;;
+              maintenance) entry=$(jq -nc --arg m "$MESSAGE" '{status: "maintenance", message: $m}') ;;
+            esac
+
+            # Keep the timestamp unless status or message actually changed.
+            if [ "$(jq -c '{status, message}' <<<"$entry")" = "$(jq -c '{status, message}' <<<"$cur")" ]; then
+              entry=$(jq -c --argjson c "$cur" '. + {updatedAt: $c.updatedAt}' <<<"$entry")
+            else
+              entry=$(jq -c --arg t "$now" '. + {updatedAt: $t}' <<<"$entry")
+            fi
+            new=$(jq -c --arg k "$key" --argjson e "$entry" '. + {($k): $e}' <<<"$new")
+          done <<<"$(jq -c '.[]' <<<"$APPS")"
+
+          # Never publish a manifest that lost an app.
+          if [ "$(jq 'length' <<<"$new")" -ne "$(jq 'length' <<<"$APPS")" ]; then
+            echo "built manifest is missing apps: $new" >&2; exit 1
           fi
 
-          if [ "$status" = "$current_status" ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+          jq -n --argjson apps "$new" '{
+            status: $apps.sync.status, message: $apps.sync.message, updatedAt: $apps.sync.updatedAt,
+            apps: $apps}' > manifest.next.json
+
+          if [ "$(jq -S -c . manifest.next.json)" = "$(jq -S -c . <<<"$old")" ]; then
+            rm manifest.next.json
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            mv manifest.next.json manifest.json
+            echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
-          {
-            echo "skip=false"
-            echo "status=$status"
-            echo "message=$message"
-          } >> "$GITHUB_OUTPUT"
 
       - name: Publish manifest
         if: steps.decide.outputs.skip != 'true'
-        env:
-          STATUS: ${{ steps.decide.outputs.status }}
-          MESSAGE: ${{ steps.decide.outputs.message }}
         run: |
           set -euo pipefail
-          jq -n --arg s "$STATUS" --arg m "$MESSAGE" \
-             --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-             '{status:$s, message:$m, updatedAt:$t}' > manifest.json
           git config user.name "manifest-bot"
           git config user.email "manifest-bot@users.noreply.github.com"
           git add manifest.json
